@@ -1,42 +1,52 @@
+# prescription.py
 from __future__ import annotations
 import base64
 import os
-from typing import List
-from datetime import date, datetime
+import glob
+import shutil
+from itertools import combinations
+from typing import List, Dict, Tuple
+from datetime import datetime
+
+import pandas as pd
+import streamlit as st
+from rapidfuzz import process, fuzz
+import httpx
+
 from langchain.chains import TransformChain
 from langchain_core.messages import HumanMessage
-from langchain_openai import ChatOpenAI
+from langchain_groq import ChatGroq
 from langchain import globals
-from langchain_core.runnables import chain
 from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.pydantic_v1 import BaseModel, Field
-import glob
-from keys import OPENAI_API_KEY
-import streamlit as st
-import pandas as pd
-import shutil
 
-os.environ["OPENAI_API_KEY"] = OPENAI_API_KEY
+# ---------------------------
+# CONFIG / KEYS
+# ---------------------------
+try:
+    # create medical_prescription_parser/keys.py with GROQ_API_KEY variable
+    from keys import GROQ_API_KEY
+    os.environ["GROQ_API_KEY"] = GROQ_API_KEY
+except Exception:
+    if "GROQ_API_KEY" not in os.environ:
+        raise RuntimeError("GROQ_API_KEY not found. Create keys.py or set environment variable.")
+
 globals.set_debug(False)
 
-parser = None
-st.set_page_config(layout="wide")
+GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"  # vision-capable
 
-# load css file
-def local_css(file_name):
-    with open(file_name) as f:
-        st.markdown(f"<style>{f.read()}</style>", unsafe_allow_html=True)
-local_css("styles.css")
+st.set_page_config(page_title="Prescription Parser + DDI Checker", layout="wide")
 
+# ---------------------------
+# SCHEMA (pydantic) used by JSON parser
+# ---------------------------
 class MedicationItem(BaseModel):
     name: str
     dosage: str
     frequency: str
     duration: str
 
-    
 class PrescriptionInformations(BaseModel):
-    """Information about an image."""
     patient_name: str = Field(description="Patient's name")
     patient_age: int = Field(description="Patient's age")
     patient_gender: str = Field(description="Patient's gender")
@@ -46,197 +56,331 @@ class PrescriptionInformations(BaseModel):
     medications: List[MedicationItem] = []
     additional_notes: str = Field(description="Additional notes or instructions")
 
+# ---------------------------
+# IMAGE -> base64 loader (for model)
+# ---------------------------
 def load_images(inputs: dict) -> dict:
-    """Load images from files and encode them as base64."""
     image_paths = inputs["image_paths"]
-  
-    def encode_image(image_path):
-        with open(image_path, "rb") as image_file:
-            return base64.b64encode(image_file.read()).decode('utf-8')
-    
-    images_base64 = [encode_image(image_path) for image_path in image_paths]
+    def encode_image(image_path: str) -> str:
+        with open(image_path, "rb") as f:
+            return base64.b64encode(f.read()).decode("utf-8")
+    images_base64 = [encode_image(p) for p in image_paths]
     return {"images": images_base64}
 
 load_images_chain = TransformChain(
     input_variables=["image_paths"],
     output_variables=["images"],
-    transform=load_images
-    )
+    transform=load_images,
+)
 
-@chain
-def image_model(inputs: dict) -> str | list[str] | dict:
-    """Invoke model with images and prompt."""
-    model = ChatOpenAI(api_key=os.environ["OPENAI_API_KEY"], model="gpt-4o")
-    image_urls = [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img}"}} for img in inputs['images']]
-    prompt = """
-    You are an expert medical transcriptionist specializing in deciphering and accurately transcribing handwritten medical prescriptions. Your role is to meticulously analyze the provided prescription images and extract all relevant information with the highest degree of precision.
+# ---------------------------
+# LLM prompt and call (Groq)
+# ---------------------------
+def _default_transcription_prompt(format_instructions: str) -> str:
+    # keep concise; parser will enforce JSON schema
+    return f"""
+You are an expert medical transcriptionist. Extract prescription fields and medications as JSON that follow the format instructions below.
+Do NOT invent values. If a field is not legible, return an empty string or empty list.
+Format instructions:
+{format_instructions}
+Return only JSON.
+""".strip()
 
-    Here are some examples of the expected output format:
+def image_model(images_b64: List[str], prompt_text: str) -> str:
+    # Build image parts compatible with Groq message format
+    image_parts = [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img}"}} for img in images_b64]
 
-    Example 1:
-    Patient's full name: John Doe
-    Patient's age: 45 /45y
-    Patient's gender: M/Male
-    Doctor's full name: Dr. Jane Smith
-    Doctor's license number: ABC123456
-    Prescription date: 2023-04-01
-    Medications:
-    - Medication name: Amoxicillin
-      Dosage: 500 mg
-      Frequency: Twice a day
-      Duration: 7 days
-    - Medication name: Ibuprofen
-      Dosage: 200 mg
-      Frequency: Every 4 hours as needed
-      Duration: 5 days
-    Additional notes: 
-    - Take medications with food.
-    - Drink plenty of water.
+    llm = ChatGroq(model=GROQ_VISION_MODEL, temperature=0.0, max_retries=2)
 
-    Example 2:
-    Patient's full name: Jane Roe
-    Patient's age: 60/60y
-    Patient's gender: F/Female
-    Doctor's full name: Dr. John Doe
-    Doctor's license number: XYZ654321
-    Prescription date: 2023-05-10
-    Medications:
-    - Medication name: Metformin
-      Dosage: 850 mg
-      Frequency: Once a day
-      Duration: 30 days
-    Additional notes: 
-    - Monitor blood sugar levels daily.
-    - Avoid sugary foods.
-
-    Your job is to extract and accurately transcribe the following details from the provided prescription images:
-    1. Patient's full name
-    2. Patient's age (handle different formats like "42y", "42yrs", "42", "42 years")
-    3. Patient's gender
-    4. Doctor's full name
-    5. Doctor's license number
-    6. Prescription date (in YYYY-MM-DD format)
-    7. List of medications including:
-       - Medication name
-       - Dosage
-       - Frequency
-       - Duration
-    8. Additional notes or instructions. Provide detailed and enhanced notes using bullet points. Organize the notes in clear bullet points for better readability.
-        - Provide detailed and enhanced notes using bullet points.
-        - If there are headings or categories within the notes, ensure the bullet points are organized under those headings.
-        - Use clear and concise language to enhance readability.
-        - Ensure the notes are structured in a way that makes them easy to follow and understand.
-
-    Important Instructions:
-    - Before extracting information, enhance the image for better readability if needed. Use techniques such as adjusting brightness, contrast, or applying filters to improve clarity.
-    - Ensure that each extracted field is accurate and clear. If any information is not legible or missing, indicate it as 'Not available'. 
-    - Do not guess or infer any information that is not clearly legible.
-    - Do not make assumptions or guesses about missing information. 
-    - Pay close attention to details like medication names, dosages, and frequencies. 
-
-    Prescription images:
-    {images_content}
-    """
-    msg = model.invoke(
-    [HumanMessage(
-        content=[
-            {"type": "text", "text": prompt},
-            {"type": "text", "text": parser.get_format_instructions()},
-            *image_urls
+    # send prompt + images as a single human message content array (LangChain Groq style)
+    msg = llm.invoke(
+        [
+            HumanMessage(
+                content=[
+                    {"type": "text", "text": prompt_text},
+                    *image_parts
+                ]
+            )
         ]
-    )],
-    temperature=0.5,   
-    stop=None,  
     )
+    # msg.content is expected to contain the model response (string)
     return msg.content
 
+parser = None  # will set inside main
+
 def get_prescription_informations(image_paths: List[str]) -> dict:
-    parser = JsonOutputParser(pydantic_object=PrescriptionInformations)
-    vision_prompt = """
-    Given the images, provide all available information including:
-    - Patient's name, age, and gender
-    - Doctor's name and license number
-    - Prescription date
-    - List of medications with name, dosage, frequency, and duration
-    - Additional notes or instructions
-    Note: If portions of the image are not clear then leave the values as empty. Do not make up the values.
-    """
-    vision_chain = load_images_chain | image_model | parser
-    return vision_chain.invoke({'image_paths': image_paths, 'prompt': vision_prompt})
+    images_result = load_images_chain.invoke({"image_paths": image_paths})
+    images_b64 = images_result["images"]
+    fmt = parser.get_format_instructions()
+    vision_prompt = _default_transcription_prompt(fmt)
+    raw = image_model(images_b64, vision_prompt)
+    # parse JSON into pydantic model -> dict
+    return parser.parse(raw)
 
+# ---------------------------
+# DDI loader (DDInter CSVs) - robust absolute path
+# ---------------------------
+# ddinter folder is expected one level up from this file
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DDINTER_DIR = os.path.abspath(os.path.join(BASE_DIR, "..", "ddinter_csv"))
 
+DDI_COLUMNS_CANDIDATES = {
+    "drug1": ["drug1_name", "drug1", "drugA", "Drug1_name", "Drug1"],
+    "drug2": ["drug2_name", "drug2", "drugB", "Drug2_name", "Drug2"],
+    "risk":  ["risk_level", "risk", "severity", "Risk_Level", "level"],
+    "mech":  ["mechanism", "Mechanism", "mech"],
+    "mgmt":  ["management", "recommendation", "Management", "advice"]
+}
+
+@st.cache_data(show_spinner=False)
+def load_ddinter_tables() -> pd.DataFrame:
+    if not os.path.isdir(DDINTER_DIR):
+        # return empty DataFrame (app will warn)
+        return pd.DataFrame()
+    files = sorted(glob.glob(os.path.join(DDINTER_DIR, "*.csv")))
+    if not files:
+        return pd.DataFrame()
+    frames = []
+    for fp in files:
+        try:
+            df = pd.read_csv(fp)
+        except UnicodeDecodeError:
+            df = pd.read_csv(fp, encoding="latin-1")
+        except Exception:
+            continue
+        frames.append(df)
+    if not frames:
+        return pd.DataFrame()
+
+    raw = pd.concat(frames, ignore_index=True)
+
+    def pick(col_group):
+        for c in col_group:
+            if c in raw.columns:
+                return c
+        return None
+
+    c1 = pick(DDI_COLUMNS_CANDIDATES["drug1"])
+    c2 = pick(DDI_COLUMNS_CANDIDATES["drug2"])
+    cr = pick(DDI_COLUMNS_CANDIDATES["risk"])
+    cm = pick(DDI_COLUMNS_CANDIDATES["mech"])
+    cg = pick(DDI_COLUMNS_CANDIDATES["mgmt"])
+
+    if not (c1 and c2):
+        return pd.DataFrame()
+
+    keep = [c for c in [c1, c2, cr, cm, cg] if c]
+    df = raw[keep].copy()
+
+    # normalize column names to canonical names
+    new_cols = ["drug1_name", "drug2_name"]
+    if cr: new_cols.append("risk_level")
+    if cm: new_cols.append("mechanism")
+    if cg: new_cols.append("management")
+    df.columns = new_cols
+
+    # normalize text values
+    for col in ["drug1_name", "drug2_name"]:
+        df[col] = df[col].astype(str).str.strip()
+
+    # build lookup key and mirror
+    df["_key"] = df["drug1_name"].str.lower().str.replace(r"[\s\-_/]", "", regex=True) + "|" + \
+                df["drug2_name"].str.lower().str.replace(r"[\s\-_/]", "", regex=True)
+    df_rev = df.copy()
+    df_rev["_key"] = df["drug2_name"].str.lower().str.replace(r"[\s\-_/]", "", regex=True) + "|" + \
+                     df["drug1_name"].str.lower().str.replace(r"[\s\-_/]", "", regex=True)
+    all_df = pd.concat([df, df_rev], ignore_index=True)
+
+    return all_df
+
+DDI_TABLE = load_ddinter_tables()
+
+@st.cache_data(show_spinner=False)
+def all_known_drug_names() -> List[str]:
+    if DDI_TABLE.empty:
+        return []
+    return pd.unique(pd.concat([DDI_TABLE["drug1_name"], DDI_TABLE["drug2_name"]], ignore_index=True)).tolist()
+
+KNOWN_NAMES = all_known_drug_names()
+
+# ---------------------------
+# Matching & interaction check (fuzzy)
+# ---------------------------
+def _norm(s: str) -> str:
+    return (s or "").lower().strip().replace("-", "").replace(" ", "").replace("_", "").replace("/", "")
+
+def best_match(name: str) -> Tuple[str, float]:
+    if not KNOWN_NAMES:
+        return name, 0.0
+    match, score, _ = process.extractOne(name, KNOWN_NAMES, scorer=fuzz.WRatio)
+    return match or name, float(score or 0.0)
+
+def find_ddi(drug_a: str, drug_b: str) -> Dict:
+    if DDI_TABLE.empty:
+        return {}
+    key = f"{_norm(drug_a)}|{_norm(drug_b)}"
+    rows = DDI_TABLE.loc[DDI_TABLE["_key"] == key]
+    if rows.empty:
+        return {}
+    row = rows.iloc[0].to_dict()
+    return {
+        "drug1_name": row.get("drug1_name", ""),
+        "drug2_name": row.get("drug2_name", ""),
+        "risk_level": row.get("risk_level", ""),
+        "mechanism": row.get("mechanism", ""),
+        "management": row.get("management", "")
+    }
+
+def check_interactions(extracted_names: List[str], threshold: int = 85) -> pd.DataFrame:
+    names = [n for n in { (x or "").strip(): None for x in extracted_names }.keys() if n]
+    if len(names) < 2:
+        return pd.DataFrame(columns=["drug_a_input","drug_b_input","drug_a_match","drug_b_match",
+                                     "match_a_score","match_b_score","risk_level","mechanism","management","found"])
+    mapping = {}
+    for n in names:
+        m, s = best_match(n)
+        mapping[n] = (m, s)
+    rows = []
+    for i in range(len(names)):
+        for j in range(i+1, len(names)):
+            a_in, b_in = names[i], names[j]
+            a_match, a_score = mapping[a_in]
+            b_match, b_score = mapping[b_in]
+            info = {}
+            # require minimum score threshold for matching to known name
+            if a_score >= threshold and b_score >= threshold:
+                info = find_ddi(a_match, b_match)
+            found = bool(info)
+            rows.append({
+                "drug_a_input": a_in,
+                "drug_b_input": b_in,
+                "drug_a_match": a_match,
+                "drug_b_match": b_match,
+                "match_a_score": round(a_score,1),
+                "match_b_score": round(b_score,1),
+                "risk_level": info.get("risk_level","") if info else "",
+                "mechanism": info.get("mechanism","") if info else "",
+                "management": info.get("management","") if info else "",
+                "found": found
+            })
+    df = pd.DataFrame(rows)
+    severity_order = {"Contraindicated":0, "High":1, "Major":1, "Serious":1, "Moderate":2, "Monitor":3, "Minor":4, "Low":4, "":5}
+    df["sev_rank"] = df["risk_level"].map(lambda x: severity_order.get(str(x).strip().title(), 10))
+    df = df.sort_values(by=["found","sev_rank"], ascending=[False, True]).drop(columns=["sev_rank"])
+    return df
+
+# ---------------------------
+# UI: main
+# ---------------------------
 def remove_temp_folder(path):
-    """ param <path> could either be relative or absolute. """
     if os.path.isfile(path) or os.path.islink(path):
-        os.remove(path)  # remove the file
+        os.remove(path)
     elif os.path.isdir(path):
-        shutil.rmtree(path)  # remove dir and all contains
+        shutil.rmtree(path)
 
-# Initialize session state
-session_state = st.session_state
-if 'uploaded_file' not in session_state:
-    session_state.uploaded_file = None
+def render_colored_dataframe(df: pd.DataFrame):
+    if df.empty:
+        st.info("No interaction pairs to show.")
+        return
+    # build colored HTML rows
+    def row_bg_color(risk):
+        r = str(risk).lower()
+        if "contra" in r or "high" in r or "serious" in r or "major" in r:
+            return "background-color:#f8d7da;"  # red-ish
+        if "moderate" in r:
+            return "background-color:#fff3cd;"  # amber
+        if r.strip() == "":
+            return "background-color:#fff3cd;"  # unknown amber
+        return "background-color:#d1e7dd;"      # green-ish
+
+    styled = df.style.apply(lambda row: [row_bg_color(row["risk_level"])]*len(row), axis=1)
+    st.write(styled.to_html(), unsafe_allow_html=True)
 
 def main():
-    st.title('Medical Prescription Parsing')
+    st.title("Medical Prescription Parsing (Groq) + DDInter Checker")
+
     global parser
     parser = JsonOutputParser(pydantic_object=PrescriptionInformations)
-    #st.header('Prescription Processing')
-    uploaded_file = st.file_uploader("Upload a Prescription image", type=["png", "jpg", "jpeg"])
-    if uploaded_file is not None:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = uploaded_file.name.split('.')[0].replace(' ', '_')
-        output_folder = os.path.join(".", f"Check_{filename}_{timestamp}")
-        os.makedirs(output_folder, exist_ok=True)
 
-        check_path = os.path.join(output_folder, uploaded_file.name)
-        with open(check_path, "wb") as f:
-            f.write(uploaded_file.getbuffer())
+    uploaded_file = st.file_uploader("Upload prescription image (png/jpg/jpeg)", type=["png","jpg","jpeg"])
+    if not uploaded_file:
+        st.info("Upload an image to extract prescription.")
+        return
 
-        with st.expander("Prescription Image", expanded=False):
-            st.image(uploaded_file, caption='Uploaded Prescription Image.', use_column_width=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = uploaded_file.name.split(".")[0].replace(" ", "_")
+    output_folder = os.path.join(".", f"Check_{filename}_{timestamp}")
+    os.makedirs(output_folder, exist_ok=True)
+    check_path = os.path.join(output_folder, uploaded_file.name)
+    with open(check_path, "wb") as f:
+        f.write(uploaded_file.getbuffer())
 
-        with st.spinner('Processing Prescription...'):  
-            final_result = get_prescription_informations([check_path])           
-            # Process and display results
-            if 'additional_notes' in final_result:
-                additional_notes = final_result['additional_notes']
-                # Format additional notes as bullet points
-                if isinstance(additional_notes, list):
-                    formatted_notes = "<br> ".join(additional_notes)
-                else:
-                    formatted_notes = additional_notes.replace("\n", "<br> ")
-                final_result['additional_notes'] = f"<ul><li>{formatted_notes}</li></ul>"
+    with st.expander("Prescription Image", expanded=False):
+        st.image(check_path, caption="Uploaded Prescription", use_column_width=True)
 
-            # # Convert final_result to a list of tuples for DataFrame creation
-            # data = [(key, final_result[key]) for key in final_result if key != 'medications']
-            # df = pd.DataFrame(data, columns=["Field", "Value"])
+    with st.spinner("Processing prescription (Groq OCR + parser)..."):
+        try:
+            final_result = get_prescription_informations([check_path])
+        except Exception as e:
+            st.error(f"Extraction failed: {e}")
+            remove_temp_folder(output_folder)
+            return
 
-            # # Display the DataFrame with bullet points
-            # st.write(df.to_html(escape=False), unsafe_allow_html=True)
+    # Display extracted info
+    st.subheader("Extracted Prescription Information")
+    if isinstance(final_result, dict):
+        # convert additional_notes nicely
+        add_notes = final_result.get("additional_notes", "")
+        if isinstance(add_notes, list):
+            add_notes = "\n".join(add_notes)
+        final_result["additional_notes"] = add_notes
 
-            # # Display medications in a separate table
-            # if 'medications' in final_result and final_result['medications']:
-            #     medications_df = pd.DataFrame(final_result['medications'])
-            #     st.subheader("Medications")
-            #     st.table(medications_df)
-
-
-            # Convert final_result to a list of tuples for DataFrame creation
-            data = [(key, final_result[key]) for key in final_result if key != 'medications']
-            df = pd.DataFrame(data, columns=["Field", "Value"])
-
-            # Display the DataFrame with custom styling
-            st.write(df.to_html(classes='custom-table', index=False, escape=False), unsafe_allow_html=True)
-
-            # Display medications in a separate table with custom styling
-            if 'medications' in final_result and final_result['medications']:
-                medications_df = pd.DataFrame(final_result['medications'])
-                st.subheader("Medications")
-                st.write(medications_df.to_html(classes='custom-table', index=False, escape=False), unsafe_allow_html=True)
-
-        # Delete temp folder
+        info_rows = [(k, final_result.get(k, "")) for k in final_result if k != "medications"]
+        info_df = pd.DataFrame(info_rows, columns=["Field","Value"])
+        st.write(info_df.to_html(classes="custom-table", index=False, escape=False), unsafe_allow_html=True)
+    else:
+        st.error("Unexpected extraction output format from parser.")
         remove_temp_folder(output_folder)
+        return
+
+    # Medications section
+    meds_list = []
+    if final_result.get("medications"):
+        st.subheader("Medications Found")
+        meds_df = pd.DataFrame(final_result["medications"])
+        # Some items may be pydantic models; normalize
+        try:
+            meds_df = meds_df.applymap(lambda x: x if not hasattr(x, '__dict__') else x.__dict__)
+        except Exception:
+            pass
+        # show table
+        st.write(meds_df.to_html(classes="custom-table", index=False, escape=False), unsafe_allow_html=True)
+        # collect medicine names
+        if "name" in meds_df.columns:
+            meds_list = [str(x).strip() for x in meds_df["name"].tolist() if str(x).strip()]
+
+    # Check interactions
+    if len(meds_list) >= 2:
+        st.subheader("Drug–Drug Interaction Check (DDInter)")
+        use_threshold = st.slider("Fuzzy-match threshold (match confidence)", min_value=60, max_value=100, value=85)
+        ddi_df = check_interactions(meds_list, threshold=use_threshold)
+        if ddi_df.empty:
+            st.info("No pairs to check / DDInter empty.")
+        else:
+            render_colored_dataframe(ddi_df)
+            # show raw table also
+            st.dataframe(ddi_df, use_container_width=True)
+            if ddi_df["found"].any():
+                high = ddi_df[ddi_df["risk_level"].str.lower().str.contains("high|serious|major|contra", na=False)]
+                if not high.empty:
+                    st.error("🚨 High-risk interactions detected. Consult a healthcare professional.")
+            else:
+                st.success("No known high-risk interactions found (unknown pairs shown as amber).")
+    else:
+        st.info("Need at least 2 medicines to check interactions.")
+
+    # cleanup
+    remove_temp_folder(output_folder)
 
 if __name__ == "__main__":
     main()
