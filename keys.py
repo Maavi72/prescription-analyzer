@@ -1,1 +1,3 @@
-OPENAI_API_KEY = "" # Enter your OpenAI API Key
+GROQ_API_KEY = "sk-xxxxxxxxxxxxxxxxxxxx"    #your api key here 
+
+
